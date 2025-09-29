@@ -1,5 +1,7 @@
-﻿using System.Text.Json;
+﻿using System.Net;
+using System.Text.Json;
 
+using PaymentGateway.Api.Exceptions;
 using PaymentGateway.Api.Models;
 using PaymentGateway.Api.Models.Requests;
 using PaymentGateway.Api.Models.Responses;
@@ -12,32 +14,27 @@ namespace PaymentGateway.Api.Services
         public required string BaseUrl { get; set; }
     }
 
-    public sealed class PaymentProcessor(ILogger<PaymentProcessor> logger, HttpClient httpClient) : IPaymentProcessor
+    public sealed class PaymentProcessor(HttpClient httpClient) : IPaymentProcessor
     {
         public async Task<PostPaymentResponse> ProcessPaymentAsync(PostPaymentRequest request, CancellationToken token)
         {
-            try
+            var httpResponse = await httpClient.PostAsJsonAsync(
+                "/payments",
+                new BankPaymentRequest(request),
+                token);
+
+            if (!httpResponse.IsSuccessStatusCode)
             {
-                var httpResponse = await httpClient.PostAsJsonAsync(
-                    "/payments",
-                    new BankPaymentRequest(request),
-                    token);
-
-                if (!httpResponse.IsSuccessStatusCode)
-                {
-                    return PostPaymentResponse(PaymentStatus.Rejected, request);
-                }
-
-                var bankResponse = JsonSerializer.Deserialize<BankPaymentResponse>(await httpResponse.Content.ReadAsStreamAsync(token));
-
-                return PostPaymentResponse(bankResponse!.Authorized ? PaymentStatus.Authorized : PaymentStatus.Declined, request);
+                return httpResponse.StatusCode == HttpStatusCode.ServiceUnavailable
+                    ? throw new PaymentGatewayBankException("Shopper bank was unavailable.")
+                    : PostPaymentResponse(PaymentStatus.Rejected, request);
             }
-            catch (Exception e)
-            {
-                logger.LogError($"Could not send payment request. Error: {e.Message}.");
-                return PostPaymentResponse(PaymentStatus.Rejected, request);
-            }
+
+            var bankResponse = JsonSerializer.Deserialize<BankPaymentResponse>(await httpResponse.Content.ReadAsStreamAsync(token));
+
+            return PostPaymentResponse(bankResponse!.Authorized ? PaymentStatus.Authorized : PaymentStatus.Declined, request);
         }
+        
 
         private static PostPaymentResponse PostPaymentResponse(PaymentStatus status, PostPaymentRequest request)
         {

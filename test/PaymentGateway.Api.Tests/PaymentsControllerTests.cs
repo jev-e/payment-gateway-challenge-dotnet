@@ -1,16 +1,16 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 
-using DotNet.Testcontainers.Builders;
-using DotNet.Testcontainers.Containers;
-
-using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+using Moq;
+using Moq.Protected;
 
 using PaymentGateway.Api.Controllers;
-using PaymentGateway.Api.Extensions;
+using PaymentGateway.Api.Models;
 using PaymentGateway.Api.Models.Requests;
 using PaymentGateway.Api.Models.Responses;
 using PaymentGateway.Api.Services;
@@ -36,7 +36,7 @@ public class PaymentsControllerTests
             Currency = "GBP"
         };
 
-        var paymentsRepository = new PaymentsRepository();
+        var paymentsRepository = new PaymentsRepository(new LoggerFactory().CreateLogger<PaymentsRepository>());
         paymentsRepository.Add(payment);
 
         var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
@@ -61,6 +61,8 @@ public class PaymentsControllerTests
         var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
         var client = webApplicationFactory.CreateClient();
 
+
+
         // Act
         var response = await client.GetAsync($"/api/Payments/{Guid.NewGuid()}");
 
@@ -68,44 +70,313 @@ public class PaymentsControllerTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
-    //[Fact]
-    //public async Task Returns200IfPaymentRequestValidAndAuthorized()
-    //{
-    //    // Arrange
-    //    await using var container = new ContainerBuilder()
-    //            .WithImage("bbyars/mountebank:2.8.1")
-    //            .WithCommand($"--configfile test_bank_simulator.ejs --allowInjection")
-    //            .WithPortBinding("2526", "2525")
-    //            .WithPortBinding("8081", "8080")
-    //            .Build();
+    [Fact]
+    public async Task Returns200IfAuthorizedPaymentRequest()
+    {
+        // Arrange
+        var handlerMock = new Mock<HttpMessageHandler>();
+        handlerMock
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage()
+            {
+                Content = new StringContent(
+                    $$"""
+                        {
+                            "authorized": true,
+                            "authorization_code" : "{{{Guid.NewGuid()}}}"
+                        }
+                        """)
+            });
 
-    //    var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
-    //    var client = webApplicationFactory.WithWebHostBuilder(builder =>
-    //    builder.ConfigureServices(services => ((ServiceCollection)services)
-    //        .AddSingleton(new PaymentsRepository())
-    //        .AddSingleton(new IsoCodeProvider(["GBP", "EUR", "USD"]))
-    //        .AddSingleton<PaymentValidator>()
-    //        .AddHttpClient<IPaymentProcessor, PaymentProcessor>(
-    //        httpOpts => httpOpts.BaseAddress = new Uri("https://localhost:8081")
-    //        )))
-    //        .CreateClient();
+        var httpClient = new HttpClient(handlerMock.Object) { BaseAddress = new Uri("https://test.checkout.debug") };
 
-    //    await container.StartAsync();
+        var isoProvider = new IsoCodeProvider(["GBP", "USD", "EUR"]);
+        var validator = new PaymentValidator(isoProvider);
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => ((ServiceCollection)services)
+                .AddSingleton<PaymentsRepository>()
+                .AddSingleton(isoProvider)
+                .AddSingleton<PaymentValidator>()
+                .AddHttpClient<IPaymentProcessor, PaymentProcessor>(_ =>
+                new PaymentProcessor(httpClient))
+                ))
+            .CreateClient();
 
-    //    // Act
-    //    var response = await client.PostAsJsonAsync(
-    //        $"/api/Payments",
-    //        new PostPaymentRequest()
-    //        {
-    //            Amount = 1000,
-    //            CardNumber = 123456789101112,
-    //            Currency = "GBP",
-    //            Cvv = 123,
-    //            ExpiryMonth = (ushort)DateTime.UtcNow.Month,
-    //            ExpiryYear = (ushort)DateTime.UtcNow.Year
-    //        });
+        var expectedLastFour = "1113";
 
-    //    // Assert
-    //    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-    //}
+        var paymentRequest = new PostPaymentRequest()
+        {
+            Amount = 1000,
+            CardNumber = 123456789101113,
+            Currency = "GBP",
+            Cvv = 123,
+            ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+            ExpiryYear = (ushort)DateTime.UtcNow.Year
+        };
+
+        // Act
+        var response = await client.PostAsJsonAsync($"/api/Payments", paymentRequest);
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var paymentResult = JsonSerializer.Deserialize<PostPaymentResponse>(
+            await response.Content.ReadAsStringAsync(),
+            new JsonSerializerOptions()
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+        Assert.NotNull(paymentResult);
+        Assert.Equal(paymentRequest.Currency, paymentResult!.Currency);
+        Assert.Equal(expectedLastFour, paymentResult.CardNumberLastFour);
+        Assert.Equal(paymentRequest.Amount, paymentResult.Amount);
+        Assert.Equal(paymentRequest.ExpiryMonth, paymentResult.ExpiryMonth);
+        Assert.Equal(paymentRequest.ExpiryYear, paymentResult.ExpiryYear);
+        Assert.Equal(PaymentStatus.Authorized, paymentResult.Status);
+    }
+
+    [Fact]
+    public async Task Returns200IfUnathorizedPaymentRequest()
+    {
+        // Arrange
+        var handlerMock = new Mock<HttpMessageHandler>();
+        handlerMock
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage()
+            {
+                Content = new StringContent(
+                    $$"""
+                        {
+                            "authorized": false,
+                            "authorization_code" : ""
+                        }
+                        """)
+            });
+
+        var httpClient = new HttpClient(handlerMock.Object) { BaseAddress = new Uri("https://test.checkout.debug") };
+
+        var isoProvider = new IsoCodeProvider(["GBP", "USD", "EUR"]);
+        var validator = new PaymentValidator(isoProvider);
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => ((ServiceCollection)services)
+                .AddSingleton<PaymentsRepository>()
+                .AddSingleton(isoProvider)
+                .AddSingleton<PaymentValidator>()
+                .AddHttpClient<IPaymentProcessor, PaymentProcessor>(_ =>
+                new PaymentProcessor(httpClient))
+                ))
+            .CreateClient();
+
+        var expectedLastFour = "1113";
+
+        var paymentRequest = new PostPaymentRequest()
+        {
+            Amount = 1000,
+            CardNumber = 123456789101113,
+            Currency = "GBP",
+            Cvv = 123,
+            ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+            ExpiryYear = (ushort)DateTime.UtcNow.Year
+        };
+
+        // Act
+        var response = await client.PostAsJsonAsync($"/api/Payments", paymentRequest);
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var paymentResult = JsonSerializer.Deserialize<PostPaymentResponse>(
+            await response.Content.ReadAsStringAsync(),
+            new JsonSerializerOptions()
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+        Assert.NotNull(paymentResult);
+        Assert.Equal(paymentRequest.Currency, paymentResult!.Currency);
+        Assert.Equal(expectedLastFour, paymentResult.CardNumberLastFour);
+        Assert.Equal(paymentRequest.Amount, paymentResult.Amount);
+        Assert.Equal(paymentRequest.ExpiryMonth, paymentResult.ExpiryMonth);
+        Assert.Equal(paymentRequest.ExpiryYear, paymentResult.ExpiryYear);
+        Assert.Equal(PaymentStatus.Declined, paymentResult.Status);
+    }
+
+    [Fact]
+    public async Task Returns400IfInvalidPropertyInPaymentRequest()
+    {
+        // Arrange
+        var isoProvider = new IsoCodeProvider(["GBP", "USD", "EUR"]);
+        var validator = new PaymentValidator(isoProvider);
+
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => ((ServiceCollection)services)
+                .AddSingleton(isoProvider)
+                .AddSingleton<PaymentValidator>()))
+            .CreateClient();
+
+        var paymentRequest = new PostPaymentRequest()
+        {
+            Amount = 1000,
+            CardNumber = 123456789101113,
+            Currency = "GBP",
+            Cvv = 12,
+            ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+            ExpiryYear = (ushort)DateTime.UtcNow.Year
+        };
+
+        // Act
+        var response = await client.PostAsJsonAsync($"/api/Payments", paymentRequest);
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+
+        var paymentResult = JsonSerializer.Deserialize<PaymentValidationProblemDetails>(
+            await response.Content.ReadAsStringAsync(),
+            new JsonSerializerOptions()
+            {
+                PropertyNameCaseInsensitive = true
+            });
+
+        Assert.NotNull(paymentResult);
+        Assert.Equal(PaymentStatus.Rejected, paymentResult!.Status);
+        Assert.Equal("CVV", paymentResult.InvalidProperties[0].Property);
+    }
+
+
+    [Fact]
+    public async Task Returns400IfMissingProperty()
+    {
+        // Arrange
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.CreateClient();
+
+        // Act
+        var response = await client.PostAsJsonAsync(
+            $"/api/Payments",
+            new
+            {
+                Amount = 1000,
+                CardNumber = 123456789101113,
+                Cvv = 12,
+                ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+                ExpiryYear = (ushort)DateTime.UtcNow.Year
+            });
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Returns502If503FromBank()
+    {
+        // Arrange
+        var handlerMock = new Mock<HttpMessageHandler>();
+        handlerMock
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage()
+            {
+                StatusCode = HttpStatusCode.ServiceUnavailable,
+            });
+
+        var httpClient = new HttpClient(handlerMock.Object) { BaseAddress = new Uri("https://test.checkout.debug") };
+
+        var isoProvider = new IsoCodeProvider(["GBP", "USD", "EUR"]);
+        var validator = new PaymentValidator(isoProvider);
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => ((ServiceCollection)services)
+                .AddSingleton<PaymentsRepository>()
+                .AddSingleton(isoProvider)
+                .AddSingleton<PaymentValidator>()
+                .AddHttpClient<IPaymentProcessor, PaymentProcessor>(_ =>
+                new PaymentProcessor(httpClient))
+                ))
+            .CreateClient();
+
+        var paymentRequest = new PostPaymentRequest()
+        {
+            Amount = 1000,
+            CardNumber = 123456789101113,
+            Currency = "GBP",
+            Cvv = 123,
+            ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+            ExpiryYear = (ushort)DateTime.UtcNow.Year
+        };
+
+        // Act
+        var response = await client.PostAsJsonAsync($"/api/Payments", paymentRequest);
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Returns400If400FromBank()
+    {
+        // Arrange
+        var handlerMock = new Mock<HttpMessageHandler>();
+        handlerMock
+            .Protected()
+            .Setup<Task<HttpResponseMessage>>(
+                "SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage()
+            {
+                StatusCode = HttpStatusCode.BadRequest,
+            });
+
+        var httpClient = new HttpClient(handlerMock.Object) { BaseAddress = new Uri("https://test.checkout.debug") };
+
+        var isoProvider = new IsoCodeProvider(["GBP", "USD", "EUR"]);
+        var validator = new PaymentValidator(isoProvider);
+        var webApplicationFactory = new WebApplicationFactory<PaymentsController>();
+        var client = webApplicationFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => ((ServiceCollection)services)
+                .AddSingleton<PaymentsRepository>()
+                .AddSingleton(isoProvider)
+                .AddSingleton<PaymentValidator>()
+                .AddHttpClient<IPaymentProcessor, PaymentProcessor>(_ =>
+                new PaymentProcessor(httpClient))
+                ))
+            .CreateClient();
+
+        var paymentRequest = new PostPaymentRequest()
+        {
+            Amount = 1000,
+            CardNumber = 123456789101113,
+            Currency = "GBP",
+            Cvv = 123,
+            ExpiryMonth = (ushort)DateTime.UtcNow.AddMonths(1).Month,
+            ExpiryYear = (ushort)DateTime.UtcNow.Year
+        };
+
+        // Act
+        var response = await client.PostAsJsonAsync($"/api/Payments", paymentRequest);
+
+        // Assert
+        Assert.NotNull(response);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
 }

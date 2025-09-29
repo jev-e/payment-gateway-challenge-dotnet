@@ -46,7 +46,6 @@ namespace PaymentGateway.Api.Validation
 
             }
 
-
             if (!codeProvider.IsValidIsoCode(request.Currency))
             {
                 errors.Add(new("Currency", "Currency must be a supported ISO currency code."));
