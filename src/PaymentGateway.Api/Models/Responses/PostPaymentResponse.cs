@@ -1,12 +1,14 @@
-﻿namespace PaymentGateway.Api.Models.Responses;
+﻿using System.Text.Json.Serialization;
 
-public class PostPaymentResponse
+namespace PaymentGateway.Api.Models.Responses;
+
+public sealed class PostPaymentResponse
 {
-    public Guid Id { get; set; }
-    public PaymentStatus Status { get; set; }
-    public int CardNumberLastFour { get; set; }
-    public int ExpiryMonth { get; set; }
-    public int ExpiryYear { get; set; }
-    public string Currency { get; set; }
-    public int Amount { get; set; }
+    public Guid Id { get; set; } = Guid.NewGuid();
+    [JsonConverter(typeof(JsonStringEnumConverter))] public PaymentStatus Status { get; set; }
+    public required string CardNumberLastFour { get; set; }
+    public ushort ExpiryMonth { get; set; }
+    public ushort ExpiryYear { get; set; }
+    public required string Currency { get; set; }
+    public long Amount { get; set; }
 }

@@ -1,26 +1,40 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 
+using PaymentGateway.Api.Models;
+using PaymentGateway.Api.Models.Requests;
 using PaymentGateway.Api.Models.Responses;
 using PaymentGateway.Api.Services;
+using PaymentGateway.Api.Validation;
 
 namespace PaymentGateway.Api.Controllers;
 
 [Route("api/[controller]")]
 [ApiController]
-public class PaymentsController : Controller
+public class PaymentsController(ILogger<PaymentsController> logger, IPaymentProcessor paymentProcessor, PaymentValidator paymentValidator, PaymentsRepository paymentsRepository) : Controller
 {
-    private readonly PaymentsRepository _paymentsRepository;
-
-    public PaymentsController(PaymentsRepository paymentsRepository)
+    [HttpGet("{id:guid}")]
+    public async Task<ActionResult<PostPaymentResponse?>> GetPaymentAsync(Guid id, CancellationToken token)
     {
-        _paymentsRepository = paymentsRepository;
+        var payment = paymentsRepository.Get(id);
+
+        return payment is null ? new NotFoundResult() : new OkObjectResult(payment);
     }
 
-    [HttpGet("{id:guid}")]
-    public async Task<ActionResult<PostPaymentResponse?>> GetPaymentAsync(Guid id)
+    [HttpPost]
+    public async Task<ActionResult<PostPaymentResponse?>> ProcessPaymentAsync(PostPaymentRequest request, CancellationToken token)
     {
-        var payment = _paymentsRepository.Get(id);
+        var validationResult = paymentValidator.Validate(request);
+        if (!validationResult.Valid)
+        {
+            return new BadRequestObjectResult(validationResult.ToValidationProblemDetails(HttpContext.TraceIdentifier));
+        }
 
-        return new OkObjectResult(payment);
+        var response = await paymentProcessor.ProcessPaymentAsync(request, token);
+
+        paymentsRepository.Add(response);
+
+        return response.Status is PaymentStatus.Declined
+            ? (ActionResult<PostPaymentResponse?>)BadRequest(response)
+            : (ActionResult<PostPaymentResponse?>)Ok(response);
     }
 }

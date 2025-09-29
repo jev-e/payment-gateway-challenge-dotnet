@@ -1,11 +1,24 @@
-﻿namespace PaymentGateway.Api.Models.Requests;
+﻿using System.ComponentModel.DataAnnotations;
 
-public class PostPaymentRequest
+namespace PaymentGateway.Api.Models.Requests;
+
+public sealed record PostPaymentRequest
 {
-    public int CardNumberLastFour { get; set; }
-    public int ExpiryMonth { get; set; }
-    public int ExpiryYear { get; set; }
-    public string Currency { get; set; }
-    public int Amount { get; set; }
-    public int Cvv { get; set; }
+    [Required]
+    public required long CardNumber { get; set; }
+
+    [Required]
+    public required ushort ExpiryMonth { get; set; }
+
+    [Required]
+    public required ushort ExpiryYear { get; set; }
+
+    [Required]
+    public required string Currency { get; set; }
+
+    [Required]
+    public required long Amount { get; set; }
+
+    [Required]
+    public required ushort Cvv { get; set; }
 }
